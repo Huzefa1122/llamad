@@ -1,0 +1,15 @@
+[Unit]
+Description=llamad - Userland llama.cpp daemon (Ollama + OpenAI + Anthropic compatible)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/llamad serve
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
+Environment=RUST_LOG=llamad=info
+
+[Install]
+WantedBy=default.target
