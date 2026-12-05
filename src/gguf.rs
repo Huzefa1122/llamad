@@ -43,8 +43,20 @@ pub struct GgufSummary {
 /// Resolve a path that may be a single .gguf file, a split shard, or a directory containing .gguf shard(s).
 /// Returns (primary_gguf_path, all_shard_paths, total_bytes).
 pub fn resolve_gguf_path(input: &Path) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
-    let canonical = fs::canonicalize(input)
-        .with_context(|| format!("GGUF path not found: {}", input.display()))?;
+    // Preserve shard symlink names like `model-00001-of-00002.gguf` so llama.cpp can locate sibling shards.
+    let fname = input.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let canonical = if fname.contains("-00001-of-") && input.exists() {
+        let abs_parent = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(fs::canonicalize)
+            .transpose()?
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        abs_parent.join(fname)
+    } else {
+        fs::canonicalize(input)
+            .with_context(|| format!("GGUF path not found: {}", input.display()))?
+    };
 
     if canonical.is_dir() {
         let mut ggufs: Vec<PathBuf> = fs::read_dir(&canonical)?

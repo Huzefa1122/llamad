@@ -195,7 +195,9 @@ _llamad() {
     'serve:Run userland daemon (Ollama + OpenAI + Anthropic compatible)'
     'run:Interactive terminal chat or one-shot prompt'
     'import:Import a GGUF file/directory with full llama.cpp params'
+    'import-ollama:Bulk-import all models from an Ollama models directory'
     'create:Import from an Ollama-style Modelfile'
+    'service:Manage userland llamad.service (status, start, stop, restart, logs)'
     'set:Update model params, build tag, or offload mode (hot reloads)'
     'unset:Remove a model param override to fall back to defaults'
     'default:View or update global default parameters (num_ctx, num_thread, ...)'
@@ -341,6 +343,20 @@ _llamad() {
         _llamad_clients
       elif (( CURRENT == 4 )); then
         _llamad_models
+      fi
+      ;;
+    service)
+      if (( CURRENT == 3 )); then
+        local -a sacts
+        sacts=('status:Show service status' 'start:Start llamad.service' 'stop:Stop llamad.service' 'restart:Restart llamad.service' 'enable:Enable and start service' 'disable:Disable and stop service' 'logs:Follow service logs')
+        _describe -t sacts 'service action' sacts
+      fi
+      ;;
+    import-ollama)
+      if (( CURRENT == 3 )); then
+        _files -/
+      else
+        _arguments '--overwrite[Overwrite already imported models]' '--filter[Only import models matching substring]:filter:'
       fi
       ;;
     completions)

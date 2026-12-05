@@ -72,6 +72,9 @@ llamad import inkling-2-mini /path/to/Inkling-2-Mini-NVFP4-Q4_K_M.gguf \
 llamad import qwen4-35b /path/to/Qwen4-35B-A3B-GGUF/UD-IQ4_XS \
   --build latest --ctx 65536 --threads 6
 
+# Bulk-import all models from an existing Ollama models directory (zero-copy!)
+llamad import-ollama /path/to/OllamaData
+
 # Or from an existing Modelfile
 llamad create mymodel -f ./Modelfile --build latest
 
@@ -124,4 +127,4 @@ eval "$(llamad env inkling-2-mini)"     # wire up any CLI/SDK in current shell
 - **Model specs:** `~/.config/llamad/models/*.toml`
 - **Server logs:** `~/.local/state/llamad/logs/<model>.log`
 - **Chat history:** `~/.local/state/llamad/history`
-- **User service:** `systemctl --user status|restart|stop llamad.service` (`journalctl --user -u llamad.service -f`)
+- **User service:** `llamad service status|start|stop|restart|enable|logs` (or `systemctl --user ... llamad.service`)

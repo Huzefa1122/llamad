@@ -5,6 +5,7 @@ mod connect;
 mod gguf;
 mod gpu;
 mod offload;
+mod ollama_import;
 mod server;
 mod supervisor;
 mod translate;
@@ -88,6 +89,26 @@ enum Commands {
         path: PathBuf,
         #[command(flatten)]
         opts: ModelParamArgs,
+    },
+
+    /// Bulk-import models directly from an Ollama models directory (zero-copy via blobs + manifests)
+    #[command(name = "import-ollama")]
+    ImportOllama {
+        /// Path to Ollama models dir (auto-detects $OLLAMA_MODELS, ~/Drives/A/OllamaData, ~/.ollama/models)
+        dir: Option<PathBuf>,
+        /// Overwrite models already imported in llamad
+        #[arg(long)]
+        overwrite: bool,
+        /// Only import models whose name contains this substring
+        #[arg(long)]
+        filter: Option<String>,
+    },
+
+    /// Manage the userland systemd service (status, start, stop, restart, enable, disable, logs)
+    Service {
+        /// Action: status (default), start, stop, restart, enable, disable, logs
+        #[arg(default_value = "status")]
+        action: String,
     },
 
     /// Create/import a model from an Ollama-style Modelfile (supports BUILD, OFFLOAD, ARGS, ENV too)
@@ -493,6 +514,88 @@ async fn main() -> Result<()> {
             println!("  build:   {build_tag}");
             println!("  offload: {}", spec.offload);
             println!("  config:  {}", saved.display());
+        }
+
+        Commands::ImportOllama {
+            dir,
+            overwrite,
+            filter,
+        } => {
+            let target_dir = if let Some(d) = dir {
+                d
+            } else {
+                ollama_import::default_ollama_dirs()
+                    .into_iter()
+                    .find(|d| d.join("blobs").is_dir())
+                    .context("Could not auto-detect an Ollama models directory. Pass the path explicitly: `llamad import-ollama /path/to/OllamaData`")?
+            };
+            println!("Importing Ollama models from {} ...", target_dir.display());
+            let report = ollama_import::import_from_ollama_dir(
+                &paths,
+                &cfg,
+                &target_dir,
+                overwrite,
+                filter.as_deref(),
+            )?;
+            println!(
+                "\nDone: {} imported, {} skipped (already present), {} failed.",
+                report.imported,
+                report.skipped_existing,
+                report.failed.len()
+            );
+            if !report.failed.is_empty() {
+                println!("Failed models:");
+                for (name, err) in &report.failed {
+                    println!("  - {name}: {err}");
+                }
+            }
+        }
+
+        Commands::Service { action } => {
+            let mut cmd = match action.to_ascii_lowercase().as_str() {
+                "status" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "status", "llamad.service", "--no-pager"]);
+                    c
+                }
+                "start" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "start", "llamad.service"]);
+                    c
+                }
+                "stop" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "stop", "llamad.service"]);
+                    c
+                }
+                "restart" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "restart", "llamad.service"]);
+                    c
+                }
+                "enable" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "enable", "--now", "llamad.service"]);
+                    c
+                }
+                "disable" => {
+                    let mut c = StdCommand::new("systemctl");
+                    c.args(["--user", "disable", "--now", "llamad.service"]);
+                    c
+                }
+                "logs" => {
+                    let mut c = StdCommand::new("journalctl");
+                    c.args(["--user", "-u", "llamad.service", "-n", "60", "-f"]);
+                    c
+                }
+                other => bail!(
+                    "Unknown service action '{other}'. Expected: status, start, stop, restart, enable, disable, logs"
+                ),
+            };
+            let status = cmd.status()?;
+            if !status.success() && action != "status" {
+                bail!("service {action} exited with {status}");
+            }
         }
 
         Commands::Create {

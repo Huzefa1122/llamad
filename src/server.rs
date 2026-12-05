@@ -10,12 +10,32 @@ use crate::translate::{
 };
 use anyhow::Result;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+
+/// Lenient JSON extractor that parses request bodies even when clients omit `Content-Type: application/json`
+/// (matching Ollama's Go HTTP server behavior, e.g. plain `curl -d '{...}'`).
+struct LenientJson(Value);
+
+impl<S: Send + Sync> FromRequest<S> for LenientJson {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")))?;
+        if bytes.is_empty() {
+            return Ok(LenientJson(json!({})));
+        }
+        serde_json::from_slice::<Value>(&bytes)
+            .map(LenientJson)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))
+    }
+}
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
@@ -208,7 +228,7 @@ async fn api_ps(State(st): State<AppState>) -> Response {
     Json(json!({ "models": items })).into_response()
 }
 
-async fn api_show(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_show(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let name = body
         .get("model")
         .or_else(|| body.get("name"))
@@ -328,7 +348,7 @@ fn format_params_summary(spec: &crate::config::ModelSpec) -> String {
     lines.join("\n")
 }
 
-async fn api_chat(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_chat(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let started_at = Instant::now();
     let model = body
         .get("model")
@@ -437,7 +457,7 @@ async fn api_chat(State(st): State<AppState>, Json(body): Json<Value>) -> Respon
     }
 }
 
-async fn api_generate(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_generate(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let started_at = Instant::now();
     let model = body
         .get("model")
@@ -629,7 +649,7 @@ async fn api_generate(State(st): State<AppState>, Json(body): Json<Value>) -> Re
     }
 }
 
-async fn api_embed(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_embed(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -666,7 +686,7 @@ async fn api_embed(State(st): State<AppState>, Json(body): Json<Value>) -> Respo
     .into_response()
 }
 
-async fn api_embeddings(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_embeddings(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -694,7 +714,7 @@ async fn api_embeddings(State(st): State<AppState>, Json(body): Json<Value>) -> 
     Json(json!({ "embedding": emb })).into_response()
 }
 
-async fn api_create(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_create(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let name = body
         .get("model")
         .or_else(|| body.get("name"))
@@ -717,7 +737,7 @@ async fn api_create(State(st): State<AppState>, Json(body): Json<Value>) -> Resp
     }
 }
 
-async fn api_copy(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_copy(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let src = body.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let dst = body
         .get("destination")
@@ -738,7 +758,7 @@ async fn api_copy(State(st): State<AppState>, Json(body): Json<Value>) -> Respon
     }
 }
 
-async fn api_delete(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn api_delete(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     let name = body
         .get("model")
         .or_else(|| body.get("name"))
@@ -775,31 +795,31 @@ async fn v1_models(State(st): State<AppState>) -> Response {
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
-async fn v1_chat_completions(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_chat_completions(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/chat/completions", false).await
 }
 
-async fn v1_completions(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_completions(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/completions", false).await
 }
 
-async fn v1_embeddings(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_embeddings(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/embeddings", false).await
 }
 
-async fn v1_responses(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_responses(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/responses", true).await
 }
 
-async fn v1_responses_input_tokens(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_responses_input_tokens(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/responses/input_tokens", true).await
 }
 
-async fn v1_messages(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_messages(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/messages", true).await
 }
 
-async fn v1_messages_count_tokens(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn v1_messages_count_tokens(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     proxy_openai_endpoint(st, body, "/v1/messages/count_tokens", true).await
 }
 
@@ -910,7 +930,7 @@ async fn llamad_status(State(st): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn llamad_stop(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn llamad_stop(State(st): State<AppState>, LenientJson(body): LenientJson) -> Response {
     if let Some(model) = body.get("model").and_then(|v| v.as_str()) {
         match st.sup.unload(model).await {
             Ok(stopped) => Json(json!({ "stopped": stopped, "model": model })).into_response(),
