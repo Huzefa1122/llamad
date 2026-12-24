@@ -75,6 +75,10 @@ llamad import qwen4-35b /path/to/Qwen4-35B-A3B-GGUF/UD-IQ4_XS \
 # Bulk-import all models from an existing Ollama models directory (zero-copy!)
 llamad import-ollama /path/to/OllamaData
 
+# Optional (qwen4 models on slow/FUSE mounts): build a fast local sidecar copy of the
+# PLE n-gram table in ~/.cache/llamad/ple/ — the auto-offload planner picks it up automatically
+llamad ple-cache qwen4-35b
+
 # Or from an existing Modelfile
 llamad create mymodel -f ./Modelfile --build latest
 

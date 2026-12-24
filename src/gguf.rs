@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -78,7 +78,10 @@ pub fn resolve_gguf_path(input: &Path) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
             .collect();
         ggufs.sort();
         if ggufs.is_empty() {
-            bail!("No .gguf model files found in directory {}", canonical.display());
+            bail!(
+                "No .gguf model files found in directory {}",
+                canonical.display()
+            );
         }
         // Prefer shard 00001-of-... if present
         let primary = ggufs
@@ -98,10 +101,7 @@ pub fn resolve_gguf_path(input: &Path) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
 }
 
 fn resolve_shards(primary: &Path) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
-    let fname = primary
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let fname = primary.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut shards = vec![primary.to_path_buf()];
 
     if let Some(idx) = fname.find("-00001-of-") {
@@ -113,8 +113,7 @@ fn resolve_shards(primary: &Path) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
                 if let Some(parent) = primary.parent() {
                     shards.clear();
                     for i in 1..=total {
-                        let candidate =
-                            parent.join(format!("{prefix}-{i:05}-of-{total:05}{ext}"));
+                        let candidate = parent.join(format!("{prefix}-{i:05}-of-{total:05}{ext}"));
                         if candidate.exists() {
                             shards.push(candidate);
                         }
@@ -151,7 +150,10 @@ pub fn inspect_gguf(input: &Path) -> Result<(PathBuf, GgufSummary)> {
 
     let version = read_u32(&mut reader)?;
     if version < 2 || version > 3 {
-        bail!("Unsupported GGUF version {version} in {}", primary.display());
+        bail!(
+            "Unsupported GGUF version {version} in {}",
+            primary.display()
+        );
     }
 
     let tensor_count = read_u64(&mut reader)?;
@@ -284,12 +286,8 @@ pub fn inspect_gguf(input: &Path) -> Result<(PathBuf, GgufSummary)> {
         expert_used_count: kv_u64
             .get(&format!("{arch}.expert_used_count"))
             .map(|&v| v as u32),
-        loop_count: kv_u64
-            .get(&format!("{arch}.loop.count"))
-            .map(|&v| v as u32),
-        loop_start: kv_u64
-            .get(&format!("{arch}.loop.start"))
-            .map(|&v| v as u32),
+        loop_count: kv_u64.get(&format!("{arch}.loop.count")).map(|&v| v as u32),
+        loop_start: kv_u64.get(&format!("{arch}.loop.start")).map(|&v| v as u32),
         loop_end: kv_u64.get(&format!("{arch}.loop.end")).map(|&v| v as u32),
         architecture: arch,
         has_chat_template,
@@ -305,6 +303,114 @@ pub fn inspect_gguf(input: &Path) -> Result<(PathBuf, GgufSummary)> {
     };
 
     Ok((primary, summary))
+}
+
+/// GGML tensor type layout: (elements per block, bytes per block).
+fn ggml_type_layout(t: u32) -> Option<(u64, u64)> {
+    Some(match t {
+        0 => (1, 4),      // f32
+        1 => (1, 2),      // f16
+        2 => (32, 18),    // q4_0
+        3 => (32, 20),    // q4_1
+        6 => (32, 22),    // q5_0
+        7 => (32, 24),    // q5_1
+        8 => (32, 34),    // q8_0
+        9 => (32, 36),    // q8_1
+        10 => (256, 84),  // q2_K
+        11 => (256, 110), // q3_K
+        12 => (256, 144), // q4_K
+        13 => (256, 176), // q5_K
+        14 => (256, 210), // q6_K
+        15 => (256, 292), // q8_K
+        16 => (256, 66),  // iq2_xxs
+        17 => (256, 74),  // iq2_xs
+        18 => (256, 98),  // iq3_xxs
+        19 => (256, 50),  // iq1_s
+        20 => (32, 18),   // iq4_nl
+        21 => (256, 110), // iq3_s
+        22 => (256, 82),  // iq2_s
+        23 => (256, 136), // iq4_xs
+        24 => (1, 1),     // i8
+        25 => (1, 2),     // i16
+        26 => (1, 4),     // i32
+        27 => (1, 8),     // i64
+        28 => (1, 8),     // f64
+        29 => (256, 56),  // iq1_m
+        30 => (1, 2),     // bf16
+        34 => (256, 54),  // tq1_0
+        35 => (256, 66),  // tq2_0
+        39 => (32, 17),   // mxfp4
+        _ => return None,
+    })
+}
+
+/// Locate a tensor across the model's GGUF shards.
+/// Returns (shard path, absolute byte offset in that shard, byte size of the tensor data).
+pub fn find_tensor(shards: &[PathBuf], want: &str) -> Result<Option<(PathBuf, u64, u64)>> {
+    for shard in shards {
+        let mut file = File::open(shard)
+            .with_context(|| format!("Failed to open GGUF shard: {}", shard.display()))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut file);
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic)?;
+        if &magic != GGUF_MAGIC {
+            continue;
+        }
+        let _ver = read_u32(&mut reader)?;
+        let tensor_count = read_u64(&mut reader)?;
+        let kv_count = read_u64(&mut reader)?;
+        let mut alignment = 32u64;
+        for _ in 0..kv_count {
+            let key = read_string(&mut reader)?;
+            let vt = read_u32(&mut reader)?;
+            if key == "general.alignment" && vt == 4 {
+                alignment = read_u32(&mut reader)? as u64;
+            } else {
+                skip_value(&mut reader, vt)?;
+            }
+        }
+        if alignment == 0 || !alignment.is_power_of_two() {
+            alignment = 32;
+        }
+        let mut found: Option<(u64, u64)> = None;
+        for _ in 0..tensor_count {
+            let name = read_string(&mut reader)?;
+            let n_dims = read_u32(&mut reader)?;
+            let mut dims = Vec::with_capacity(n_dims as usize);
+            for _ in 0..n_dims {
+                dims.push(read_u64(&mut reader)?);
+            }
+            let dtype = read_u32(&mut reader)?;
+            let offset = read_u64(&mut reader)?;
+            if name == want {
+                let (blck, tsz) = ggml_type_layout(dtype).with_context(|| {
+                    format!("Unsupported ggml tensor type {dtype} for '{name}'")
+                })?;
+                if dims.is_empty() || dims[0] % blck != 0 {
+                    bail!("Unexpected shape {dims:?} for '{name}'");
+                }
+                let mut nelems = 1u64;
+                for d in &dims {
+                    nelems = nelems.saturating_mul(*d);
+                }
+                found = Some((offset, nelems / blck * tsz));
+            }
+        }
+        if let Some((rel, n_bytes)) = found {
+            let header_end = reader.stream_position()?;
+            let data_start = (header_end + alignment - 1) / alignment * alignment;
+            let file_len = fs::metadata(shard)?.len();
+            let abs = data_start + rel;
+            if abs + n_bytes > file_len {
+                bail!(
+                    "Tensor '{want}' extends past the end of {}",
+                    shard.display()
+                );
+            }
+            return Ok(Some((shard.clone(), abs, n_bytes)));
+        }
+    }
+    Ok(None)
 }
 
 fn count_shard_params(path: &Path) -> Result<u64> {

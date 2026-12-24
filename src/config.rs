@@ -101,6 +101,21 @@ impl BuildConfig {
         }
         false
     }
+
+    /// Detect if this build has the TriAttention KV compression patch.
+    pub fn is_triattn_patched(&self) -> bool {
+        let s = self.binary.to_string_lossy().to_ascii_lowercase();
+        if s.contains("triattn") {
+            return true;
+        }
+        if let Some(lib_dir) = self.effective_lib_dir() {
+            let lib_str = lib_dir.to_string_lossy().to_ascii_lowercase();
+            if lib_str.contains("triattn") {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -328,6 +343,18 @@ pub struct LlamaParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moe_cache_admit: Option<f32>,
 
+    // TriAttention KV compression (arXiv:2604.04921 + arXiv:2607.13051)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triattn_stats: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triattn_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triattn_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triattn_sink: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triattn_divide: Option<u32>,
+
     // Arbitrary passthrough to llama-server
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
@@ -428,6 +455,11 @@ impl LlamaParams {
             prefetch: self.prefetch.clone().or_else(|| base.prefetch.clone()),
             f16_max_kv: self.f16_max_kv.or(base.f16_max_kv),
             moe_cache_admit: self.moe_cache_admit.or(base.moe_cache_admit),
+            triattn_stats: self.triattn_stats.clone().or_else(|| base.triattn_stats.clone()),
+            triattn_budget: self.triattn_budget.or(base.triattn_budget),
+            triattn_window: self.triattn_window.or(base.triattn_window),
+            triattn_sink: self.triattn_sink.or(base.triattn_sink),
+            triattn_divide: self.triattn_divide.or(base.triattn_divide),
             extra_args,
             env,
         }
@@ -478,6 +510,11 @@ pub const ALL_PARAM_NAMES: &[&str] = &[
     "prefetch",
     "f16_max_kv",
     "moe_cache_admit",
+    "triattn_stats",
+    "triattn_budget",
+    "triattn_window",
+    "triattn_sink",
+    "triattn_divide",
     "offload",
     "keep_alive",
     "vram_headroom",
@@ -560,6 +597,11 @@ pub fn unset_param_key(params: &mut LlamaParams, key: &str) -> Result<()> {
         "prefetch" => params.prefetch = None,
         "f16_max_kv" => params.f16_max_kv = None,
         "moe_cache_admit" => params.moe_cache_admit = None,
+        "triattn_stats" => params.triattn_stats = None,
+        "triattn_budget" => params.triattn_budget = None,
+        "triattn_window" => params.triattn_window = None,
+        "triattn_sink" => params.triattn_sink = None,
+        "triattn_divide" => params.triattn_divide = None,
         other => bail!("Unknown parameter '{other}'"),
     }
     Ok(())
@@ -991,6 +1033,11 @@ pub fn apply_param_kv(
         "prefetch" => params.prefetch = Some(val.to_string()),
         "f16_max_kv" => params.f16_max_kv = Some(val.parse()?),
         "moe_cache_admit" => params.moe_cache_admit = Some(val.parse()?),
+        "triattn_stats" => params.triattn_stats = Some(PathBuf::from(val)),
+        "triattn_budget" => params.triattn_budget = Some(val.parse()?),
+        "triattn_window" => params.triattn_window = Some(val.parse()?),
+        "triattn_sink" => params.triattn_sink = Some(val.parse()?),
+        "triattn_divide" => params.triattn_divide = Some(val.parse()?),
         "offload" => *offload = val.parse()?,
         other => bail!("Unknown parameter '{other}' (use --arg to pass raw llama-server flags)"),
     }

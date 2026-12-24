@@ -1,8 +1,24 @@
-use crate::config::{AppConfig, BuildConfig, ModelSpec, OffloadMode};
+use crate::config::{AppConfig, BuildConfig, ModelSpec, OffloadMode, Paths};
 use crate::gpu::query_gpus;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// Fast local sidecar copy of the qwen4 PLE n-gram table (raw tensor bytes), if one was built
+/// with `llamad ple-cache <model>`.
+pub fn qwen4_ple_cache_path(spec: &ModelSpec) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let key = if spec.gguf.digest.is_empty() {
+        spec.name.replace([':', '/', '\\'], "_")
+    } else {
+        spec.gguf.digest.clone()
+    };
+    Some(
+        PathBuf::from(home)
+            .join(".cache/llamad/ple")
+            .join(format!("{key}.bin")),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
@@ -27,13 +43,18 @@ pub fn build_launch_plan(
     let free_vram_mib = gpus.first().map(|g| g.free_mib).unwrap_or(0);
     let total_vram_mib = gpus.first().map(|g| g.total_mib).unwrap_or(0);
     let has_gpu = !gpus.is_empty() && free_vram_mib >= 512;
-    let headroom = spec
-        .vram_headroom_mib
+    let headroom = std::env::var("LLAMAD_VRAM_HEADROOM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or(spec.vram_headroom_mib)
         .unwrap_or(cfg.default_vram_headroom_mib);
 
     let merged_params = spec.params.merge_over(&cfg.defaults);
     let p = &merged_params;
-    let is_inkling = spec.gguf.architecture == "inkling2_loop" || spec.gguf.architecture == "inkling2";
+    let is_inkling =
+        spec.gguf.architecture == "inkling2_loop" || spec.gguf.architecture == "inkling2";
+    let is_qwen4 = spec.gguf.architecture == "qwen4exp";
+    let is_minicpm5 = spec.gguf.architecture == "minicpm5_moe";
     let is_patched_inkling_build = build.is_inkling_patched();
     let is_moe = spec.gguf.expert_count.unwrap_or(0) > 1;
 
@@ -49,6 +70,8 @@ pub fn build_launch_plan(
                 OffloadMode::Cpu
             } else if is_inkling && is_patched_inkling_build {
                 OffloadMode::InklingCache
+            } else if is_qwen4 || (is_minicpm5 && build.is_triattn_patched()) {
+                OffloadMode::MoeCache
             } else {
                 OffloadMode::Fit
             }
@@ -148,7 +171,11 @@ pub fn build_launch_plan(
                 (1033i64, 464i64, 466i64)
             };
 
-            let auto_kv = if effective_ctx > 65536 { "q4_0" } else { "q8_0" };
+            let auto_kv = if effective_ctx > 65536 {
+                "q4_0"
+            } else {
+                "q8_0"
+            };
             let chosen_kv = kv_k.as_deref().unwrap_or(auto_kv).to_string();
             if kv_k.is_none() {
                 kv_k = Some(chosen_kv.clone());
@@ -236,6 +263,497 @@ pub fn build_launch_plan(
             }
         }
 
+        OffloadMode::MoeCache if is_qwen4 => {
+            // Qwen4-35B-A3B (qwen4exp) VRAM-aware hybrid/full-GPU planner:
+            // - Streams the ~10.8 GiB PLE n-gram table lazily from SSD (--lazy-mode on -ot ple=CPU).
+            // - When running on the TriAttention-patched build with calibrated pre-RoPE Q stats,
+            //   caps physical KV at budget + slack (~18.9K cells for budget=16384 -> 13.8x KV reduction)
+            //   while exposing full logical 256K context: unlocks q8_0 KV, -ub 1024 (~600 t/s prefill),
+            //   draft-mtp + blk.40 on GPU, and a 1.4-1.7 GiB MoE expert cache (~50-58 t/s decode)
+            //   with ~800-1000 MiB VRAM headroom for desktop/Chromium.
+            // - On stock builds without TriAttention, falls back to q4_0 KV + -ub 128 at >=128K context.
+            // - Automatically scales up to full-GPU offload on 24+ GB GPUs (e.g. RTX 3090).
+            let user_set_triattn = p
+                .extra_args
+                .iter()
+                .any(|a| a == "--triattn-budget" || a == "--triattn-stats");
+            let default_qwen4_stats = Paths::resolve()
+                .ok()
+                .map(|paths| paths.config_dir.join("triattn/qwen4-35b-a3b.triattn"));
+            let resolved_triattn_stats = p.triattn_stats.clone().or_else(|| {
+                if build.is_triattn_patched() {
+                    default_qwen4_stats.filter(|path| path.exists())
+                } else {
+                    None
+                }
+            });
+            let triattn_budget = p.triattn_budget.unwrap_or(16384);
+            let triattn_window = p.triattn_window.unwrap_or(128);
+            let triattn_sink = p.triattn_sink.unwrap_or(32);
+            let triattn_divide = p.triattn_divide.unwrap_or(128);
+            let triattn_active = build.is_triattn_patched()
+                && !user_set_triattn
+                && triattn_budget > 0
+                && effective_ctx > triattn_budget as u64
+                && resolved_triattn_stats
+                    .as_ref()
+                    .is_some_and(|path| path.exists());
+
+            let auto_kv = if triattn_active || effective_ctx <= 65536 {
+                "q8_0"
+            } else {
+                "q4_0"
+            };
+            let chosen_kv = kv_k.as_deref().unwrap_or(auto_kv).to_string();
+            if kv_k.is_none() {
+                kv_k = Some(chosen_kv.clone());
+            }
+            if kv_v.is_none() {
+                kv_v = Some(chosen_kv.clone());
+            }
+
+            let free = free_vram_mib as i64;
+            let hr = headroom as i64;
+            let kv_per_32k: i64 = match chosen_kv.as_str() {
+                "q4_0" | "q4_1" => 225, // 180 MiB attn + 45 MiB indexer per 32K
+                "q8_0" => 425,          // 340 MiB attn + 85 MiB indexer per 32K
+                _ => 800,               // f16: 640 MiB attn + 160 MiB indexer per 32K
+            };
+            let phys_ctx_for = |ub_c: u32, b_c: u32| -> i64 {
+                if triattn_active {
+                    let slack = triattn_divide + b_c.max(ub_c) + 256;
+                    (((triattn_budget + slack + 255) / 256) * 256) as i64
+                } else {
+                    effective_ctx as i64
+                }
+            };
+            // measured on the RTX 2070: the CUDA compute buffer grows by ~0.313 MiB per ubatch token
+            // (334 MiB at -ub 1024, 1302 MiB at -ub 4096)
+            let triattn_compute_mib = |ub_c: u32, phys_c: i64| -> i64 {
+                let kv_extra = (phys_c * 10) / 16384;
+                (14 + (ub_c as i64 * 313) / 1000 + kv_extra).max(240)
+            };
+
+            let user_lw = p
+                .env
+                .get("LLAMA_LAYERWISE_PREFILL")
+                .is_some_and(|v| v != "0");
+            let b = batch_size.unwrap_or(if triattn_active || effective_ctx < 131072 {
+                4096
+            } else {
+                1024
+            });
+            let ub_default: u32 = if triattn_active {
+                // Bigger ubatches stream the host experts to the GPU once per batch instead of once
+                // per 1024 tokens (4K ubatch lifts real 4-6K prefill from ~340 to ~750-900 t/s).
+                // Pick the largest ubatch that still leaves room for a useful MoE expert cache.
+                let mut chosen = 1024u32;
+                for cand in [4096u32, 2048u32, 1024u32] {
+                    let phys_c = phys_ctx_for(cand, b);
+                    let kv_c = (phys_c * kv_per_32k) / 32768 + 68;
+                    let compute_c = triattn_compute_mib(cand, phys_c);
+                    let mtp_c = ((phys_c * 80) / 32768 + 30).max(55);
+                    let surplus = free - (2122 + kv_c + compute_c + 350) - mtp_c - hr;
+                    if surplus >= 384 {
+                        chosen = cand;
+                        break;
+                    }
+                }
+                chosen
+            } else if effective_ctx >= 131072 {
+                128
+            } else {
+                512
+            };
+            let ub = ubatch_size.unwrap_or(ub_default);
+            // layer-wise prefill only when explicitly requested: its pageable uploads currently
+            // serialize with the pass compute, while the regular -ub path already streams at PCIe speed
+            let lw_want = build.is_triattn_patched() && triattn_active && user_lw && ub < 2048;
+
+            let phys_ctx = phys_ctx_for(ub, b);
+            let kv_mib = (phys_ctx * kv_per_32k) / 32768 + 68;
+            let model_mib = (spec.gguf.total_size_bytes / (1024 * 1024)) as i64;
+            let non_ple_mib = (model_mib - 11000).max(4000);
+
+            let user_set_spec =
+                p.model_draft.is_some() || p.extra_args.iter().any(|a| a == "--spec-type");
+            let user_set_lazy = p
+                .extra_args
+                .iter()
+                .any(|a| a == "--lazy-mode" || a == "-lzm");
+            if !user_set_lazy {
+                args.push("--lazy-mode".into());
+                args.push("on".into());
+            }
+            // use the fast local PLE sidecar when present (the model files may be on a slow FUSE mount)
+            if let Some(ple_cache) = qwen4_ple_cache_path(spec) {
+                if ple_cache.exists() {
+                    env.insert(
+                        "LLAMA_QWEN4_PLE_FILE".into(),
+                        ple_cache.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+
+            if triattn_active {
+                if let Some(stats_path) = &resolved_triattn_stats {
+                    args.push("--triattn-stats".into());
+                    args.push(stats_path.to_string_lossy().into_owned());
+                    args.push("--triattn-budget".into());
+                    args.push(triattn_budget.to_string());
+                    args.push("--triattn-window".into());
+                    args.push(triattn_window.to_string());
+                    args.push("--triattn-sink".into());
+                    args.push(triattn_sink.to_string());
+                    args.push("--triattn-divide".into());
+                    args.push(triattn_divide.to_string());
+                }
+            }
+
+            // Full-GPU fast path (e.g. RTX 3090 / 4090 / 24-32 GB GPU)
+            let full_gpu_need = non_ple_mib + kv_mib + 1400 + hr;
+            if free >= full_gpu_need && p.cpu_moe != Some(true) && p.moe_cache_mib.is_none() {
+                args.push("-ngl".into());
+                args.push(p.gpu_layers.unwrap_or(99).to_string());
+                args.push("-fit".into());
+                args.push("off".into());
+                let mut mtp_on = false;
+                if !user_set_spec {
+                    let mtp_need = (phys_ctx * 80) / 32768 + 250;
+                    if free >= full_gpu_need + mtp_need {
+                        args.push("--spec-type".into());
+                        args.push("draft-mtp".into());
+                        args.push("--spec-draft-n-max".into());
+                        args.push(p.draft_max.unwrap_or(2).to_string());
+                        args.push("--spec-draft-n-ubatch".into());
+                        args.push("64".into());
+                        args.push("-ctkd".into());
+                        args.push("f16".into());
+                        args.push("-ctvd".into());
+                        args.push("f16".into());
+                        mtp_on = true;
+                    }
+                }
+                extra_ot.push("ple=CPU".into());
+                offload_summary = format!(
+                    "qwen4-gpu (VRAM {free_vram_mib}/{total_vram_mib} MiB free, kv={chosen_kv}, triattn={}, mtp={mtp_on}, ple=lazy-ssd)",
+                    if triattn_active { format!("{triattn_budget}") } else { "off".into() }
+                );
+            } else {
+                // Hybrid GPU+CPU path tuned for 8-16 GB GPUs
+                ubatch_size = Some(ub);
+                batch_size = Some(b);
+
+                // Measured RTX 2070 target footprint: trunk ~2122 + kv + compute + ~350 CUDA ctx+transient
+                let compute_mib: i64 = if triattn_active {
+                    triattn_compute_mib(ub, phys_ctx)
+                } else if chosen_kv.starts_with("q4") {
+                    // Q4 KV dequantizes 1 layer into a 512 MiB f16 scratch at 256K (scales with ctx)
+                    let dequant = (phys_ctx * 512) / 262144;
+                    let qsa = (phys_ctx * ub as i64 * 185) / (262144 * 128);
+                    (dequant + qsa).max(240)
+                } else {
+                    ((phys_ctx * ub as i64 * 220) / (262144 * 128)).max(240)
+                };
+                let target_mib = 2122 + kv_mib + compute_mib + 350;
+
+                // Measured MTP delta with -ctkd f16 -ctvd f16 --spec-draft-n-ubatch 64:
+                // ~66 MiB at phys_ctx=18.9K (TriAttention), ~660 MiB at phys_ctx=256K
+                let mtp_delta_mib = if triattn_active {
+                    ((phys_ctx * 80) / 32768 + 30).max(55)
+                } else {
+                    ((phys_ctx * 660) / 262144).max(260)
+                };
+
+                args.push("-ngl".into());
+                args.push(p.gpu_layers.unwrap_or(99).to_string());
+                args.push("-fit".into());
+                args.push("off".into());
+
+                let mut used = target_mib;
+                let mut mtp_on = false;
+                if !user_set_spec && free >= used + mtp_delta_mib + hr {
+                    if build.is_triattn_patched() {
+                        args.push("--spec-type".into());
+                        args.push("ngram-mod,draft-mtp".into());
+                        args.push("--spec-ngram-mod-n-match".into());
+                        args.push("16".into());
+                        args.push("--spec-ngram-mod-n-max".into());
+                        args.push("24".into());
+                        args.push("--spec-ngram-mod-n-min".into());
+                        args.push("3".into());
+                    } else {
+                        args.push("--spec-type".into());
+                        args.push("draft-mtp".into());
+                    }
+                    args.push("--spec-draft-n-max".into());
+                    args.push(p.draft_max.unwrap_or(2).to_string());
+                    args.push("--spec-draft-n-ubatch".into());
+                    args.push("64".into());
+                    args.push("-ctkd".into());
+                    args.push("f16".into());
+                    args.push("-ctvd".into());
+                    args.push("f16".into());
+                    used += mtp_delta_mib;
+                    mtp_on = true;
+                }
+
+                // Only enable MoE cache if surplus >= 1024 MiB (below ~1 GiB, PCIe upload thrash hurts speed).
+                // Note: -ot for blk.40 MUST precede -cmoe because tensor_buft_overrides is first-match-wins.
+                // Combine into a single comma-separated -ot flag to avoid upstream deprecation warnings.
+                let mut blk40_gpu = false;
+                let mut surplus = free - used - hr;
+                let mut qwen4_ot: Vec<String> = Vec::new();
+                if mtp_on && surplus >= 1450 {
+                    qwen4_ot.push(r"blk\.40\.ffn_.*_exps=CUDA0".into());
+                    surplus -= 420;
+                    blk40_gpu = true;
+                }
+                // Layer-wise prefill (PR #33946): uploads each layer's host experts once per batch (-b 4096)
+                // instead of once per ubatch (-ub 1024), doubling 4K-8K prefill (~700-805 t/s on RTX 2070).
+                // Reserves 2x416 MiB staging + F32 residual (32 MiB/1K batch) + extra h_nextn_dev if b > 2048.
+                let mut lw_on = false;
+                if lw_want && b > ub {
+                    let resid_mib = (b as i64 * 32) / 1024;
+                    let mtp_extra = if mtp_on && b > 2048 {
+                        ((b as i64 - 2048) * 32) / 1024
+                    } else {
+                        0
+                    };
+                    let lw_vram_mib = 832 + resid_mib + mtp_extra;
+                    if surplus >= lw_vram_mib + 700 {
+                        surplus -= lw_vram_mib;
+                        env.insert("LLAMA_LAYERWISE_PREFILL".into(), "1".into());
+                        lw_on = true;
+                    }
+                }
+                qwen4_ot.push("ple=CPU".into());
+                qwen4_ot.push(r"token_embd\.weight=CPU".into());
+                for ot in &p.override_tensor {
+                    if !qwen4_ot.iter().any(|x| x == ot) {
+                        qwen4_ot.push(ot.clone());
+                    }
+                }
+                args.push("-ot".into());
+                args.push(qwen4_ot.join(","));
+                args.push("-cmoe".into());
+
+                let min_cache = if lw_on { 640 } else { 384 };
+                let final_cache = p.moe_cache_mib.map(|v| v as i64).unwrap_or_else(|| {
+                    if surplus >= min_cache {
+                        surplus
+                    } else {
+                        0
+                    }
+                });
+                let mut ace_on = false;
+                if final_cache >= 256 {
+                    let cpu_share = p.moe_cache_cpu_share.unwrap_or(0.95);
+                    args.push("--moe-cache-mib".into());
+                    args.push(final_cache.to_string());
+                    args.push("--moe-cache-cpu-share".into());
+                    args.push(format!("{cpu_share}"));
+                    if build.is_triattn_patched() {
+                        let admit = p.moe_cache_admit.unwrap_or(0.8);
+                        env.insert("LLAMA_MOE_CACHE_BG".into(), "1".into());
+                        env.insert("LLAMA_MOE_CACHE_ADMIT".into(), format!("{admit}"));
+                        env.insert("LLAMA_MOE_CACHE_BG_MAX".into(), "48".into());
+                        // Cache-Aware ACE dynamic expert skipping (ace_safe: tau=0.10, renorm=0, m_min=4, L4-37)
+                        if let Some(ace_path) = Paths::resolve()
+                            .ok()
+                            .map(|paths| paths.config_dir.join("ace/qwen4-35b-a3b.ace"))
+                            .filter(|path| path.exists())
+                        {
+                            let disabled = p
+                                .env
+                                .get("LLAMA_MOE_ACE_TAU")
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .map(|v| v <= 0.0)
+                                .unwrap_or(false);
+                            if !disabled {
+                                env.insert(
+                                    "LLAMA_MOE_ACE_FILE".into(),
+                                    ace_path.to_string_lossy().into_owned(),
+                                );
+                                env.insert("LLAMA_MOE_ACE_MODE".into(), "cache_aware".into());
+                                env.insert("LLAMA_MOE_ACE_TAU".into(), "0.10".into());
+                                env.insert("LLAMA_MOE_ACE_RENORM".into(), "0".into());
+                                env.insert("LLAMA_MOE_ACE_MIN".into(), "4".into());
+                                env.insert("LLAMA_MOE_ACE_MIN_LAYER".into(), "4".into());
+                                env.insert("LLAMA_MOE_ACE_MAX_LAYER".into(), "37".into());
+                                ace_on = true;
+                            }
+                        }
+                    }
+                }
+
+                offload_summary = if triattn_active {
+                    format!(
+                        "qwen4-triattn (VRAM {free_vram_mib}/{total_vram_mib} MiB free, margin {hr} MiB, budget={triattn_budget}/{effective_ctx}, kv={chosen_kv}, b={b}, ub={ub}, lw={lw_on}, mtp={mtp_on}, blk40_gpu={blk40_gpu}, moe_cache={final_cache} MiB, ace={ace_on})"
+                    )
+                } else {
+                    format!(
+                        "qwen4-hybrid (VRAM {free_vram_mib}/{total_vram_mib} MiB free, margin {hr} MiB, kv={chosen_kv}, ub={ub}, mtp={mtp_on}, blk40_gpu={blk40_gpu}, moe_cache={final_cache} MiB, ace={ace_on})"
+                    )
+                };
+            }
+        }
+
+        OffloadMode::MoeCache if is_minicpm5 => {
+            // MiniCPM5-15B-A2.5B (minicpm5_moe) VRAM-aware TriAttention + Async BG MoE Cache planner:
+            // - Dense trunk is only ~719 MiB; TriAttention shrinks 256K q8_0 KV from 3.75 GiB -> ~275 MiB.
+            // - Feeds all freed VRAM into the async background MoE cache (~4.0 GB = ~51% of all experts -> ~87% hit rate)
+            //   plus lossless ngram-mod(16,24) drafting (82 t/s pure reasoning, 87-207 t/s coding/file edits).
+            // - Auto-scales to full GPU offload on 12-24 GB GPUs.
+            let user_set_triattn = p
+                .extra_args
+                .iter()
+                .any(|a| a == "--triattn-budget" || a == "--triattn-stats");
+            let default_cpm_stats = Paths::resolve()
+                .ok()
+                .map(|paths| paths.config_dir.join("triattn/minicpm5-15b-a2.5b.triattn"));
+            let resolved_triattn_stats = p.triattn_stats.clone().or_else(|| {
+                if build.is_triattn_patched() {
+                    default_cpm_stats.filter(|path| path.exists())
+                } else {
+                    None
+                }
+            });
+            let triattn_budget = p.triattn_budget.unwrap_or(16384);
+            let triattn_window = p.triattn_window.unwrap_or(128);
+            let triattn_sink = p.triattn_sink.unwrap_or(32);
+            let triattn_divide = p.triattn_divide.unwrap_or(128);
+            let triattn_active = build.is_triattn_patched()
+                && !user_set_triattn
+                && triattn_budget > 0
+                && effective_ctx > triattn_budget as u64
+                && resolved_triattn_stats
+                    .as_ref()
+                    .is_some_and(|path| path.exists());
+
+            let auto_kv = if triattn_active || effective_ctx <= 65536 {
+                "q8_0"
+            } else {
+                "q4_0"
+            };
+            let chosen_kv = kv_k.as_deref().unwrap_or(auto_kv).to_string();
+            if kv_k.is_none() {
+                kv_k = Some(chosen_kv.clone());
+            }
+            if kv_v.is_none() {
+                kv_v = Some(chosen_kv.clone());
+            }
+
+            let ub = ubatch_size.unwrap_or(1024);
+            let b = batch_size.unwrap_or(2048).max(ub);
+            ubatch_size = Some(ub);
+            batch_size = Some(b);
+
+            let phys_ctx: i64 = if triattn_active {
+                let slack = triattn_divide + b.max(ub) + 256;
+                (((triattn_budget + slack + 255) / 256) * 256) as i64
+            } else {
+                effective_ctx as i64
+            };
+
+            // 28 full-attention layers x 2 (K+V) x 2 KV heads x 128 dims
+            let kv_per_32k: i64 = match chosen_kv.as_str() {
+                "q4_0" | "q4_1" => 260,
+                "q8_0" => 480,
+                _ => 896,
+            };
+            let kv_mib = (phys_ctx * kv_per_32k) / 32768;
+            let model_mib = (spec.gguf.total_size_bytes / (1024 * 1024)) as i64;
+            let free = free_vram_mib as i64;
+            let hr = headroom as i64;
+
+            let user_set_spec =
+                p.model_draft.is_some() || p.extra_args.iter().any(|a| a == "--spec-type");
+
+            if triattn_active {
+                if let Some(stats_path) = &resolved_triattn_stats {
+                    args.push("--triattn-stats".into());
+                    args.push(stats_path.to_string_lossy().into_owned());
+                    args.push("--triattn-budget".into());
+                    args.push(triattn_budget.to_string());
+                    args.push("--triattn-window".into());
+                    args.push(triattn_window.to_string());
+                    args.push("--triattn-sink".into());
+                    args.push(triattn_sink.to_string());
+                    args.push("--triattn-divide".into());
+                    args.push(triattn_divide.to_string());
+                }
+            }
+
+            if !user_set_spec && build.is_triattn_patched() {
+                args.push("--spec-type".into());
+                args.push("ngram-mod".into());
+                args.push("--spec-ngram-mod-n-match".into());
+                args.push("16".into());
+                args.push("--spec-ngram-mod-n-max".into());
+                args.push("24".into());
+                args.push("--spec-ngram-mod-n-min".into());
+                args.push("3".into());
+            }
+
+            // Full-GPU fast path (e.g. 12-24 GB GPU)
+            let full_gpu_need = model_mib + kv_mib + 600 + hr;
+            if free >= full_gpu_need && p.cpu_moe != Some(true) && p.moe_cache_mib.is_none() {
+                args.push("-ngl".into());
+                args.push(p.gpu_layers.unwrap_or(99).to_string());
+                args.push("-fit".into());
+                args.push("off".into());
+                offload_summary = format!(
+                    "minicpm5-gpu (VRAM {free_vram_mib}/{total_vram_mib} MiB free, kv={chosen_kv}, triattn={})",
+                    if triattn_active { format!("{triattn_budget}") } else { "off".into() }
+                );
+            } else {
+                // Measured RTX 2070 base: ~719 dense trunk + kv_mib + ~370 compute (-ub 1024) + ~230 CUDA ctx+transient
+                let compute_mib: i64 = 370 + ((ub as i64 - 1024).max(0) * 180) / 1024;
+                let base_mib = 719 + kv_mib + compute_mib + 230;
+                let host_experts_mib = (model_mib - 850).max(1024);
+                let surplus = (free - base_mib - hr).clamp(0, host_experts_mib);
+
+                args.push("-ngl".into());
+                args.push(p.gpu_layers.unwrap_or(99).to_string());
+                args.push("-fit".into());
+                args.push("off".into());
+                args.push("-cmoe".into());
+                extra_ot.push(r"token_embd\.weight=CPU".into());
+
+                let final_cache = p.moe_cache_mib.map(|v| v as i64).unwrap_or_else(|| {
+                    if surplus >= 512 {
+                        surplus
+                    } else {
+                        0
+                    }
+                });
+                if final_cache >= 256 {
+                    let cpu_share = p.moe_cache_cpu_share.unwrap_or(0.9);
+                    args.push("--moe-cache-mib".into());
+                    args.push(final_cache.to_string());
+                    args.push("--moe-cache-cpu-share".into());
+                    args.push(format!("{cpu_share}"));
+                    if build.is_triattn_patched() {
+                        let admit = p.moe_cache_admit.unwrap_or(0.8);
+                        env.insert("LLAMA_MOE_CACHE_BG".into(), "1".into());
+                        env.insert("LLAMA_MOE_CACHE_ADMIT".into(), format!("{admit}"));
+                        env.insert("LLAMA_MOE_CACHE_BG_MAX".into(), "48".into());
+                    }
+                }
+
+                offload_summary = if triattn_active {
+                    format!(
+                        "minicpm5-triattn (VRAM {free_vram_mib}/{total_vram_mib} MiB free, margin {hr} MiB, budget={triattn_budget}/{effective_ctx}, kv={chosen_kv}, ub={ub}, moe_cache={final_cache} MiB)"
+                    )
+                } else {
+                    format!(
+                        "minicpm5-hybrid (VRAM {free_vram_mib}/{total_vram_mib} MiB free, margin {hr} MiB, kv={chosen_kv}, ub={ub}, moe_cache={final_cache} MiB)"
+                    )
+                };
+            }
+        }
+
         OffloadMode::MoeCache => {
             // General MoE expert cache mode
             let chosen_kv = kv_k.as_deref().unwrap_or("q8_0").to_string();
@@ -295,11 +813,7 @@ pub fn build_launch_plan(
             args.push("-fit".into());
             args.push(p.fit.as_deref().unwrap_or("on").to_string());
             args.push("-fitt".into());
-            args.push(
-                p.fit_target
-                    .clone()
-                    .unwrap_or_else(|| headroom.to_string()),
-            );
+            args.push(p.fit_target.clone().unwrap_or_else(|| headroom.to_string()));
             if let Some(fc) = p.fit_ctx {
                 args.push("-fitc".into());
                 args.push(fc.to_string());
@@ -340,7 +854,8 @@ pub fn build_launch_plan(
             args.push(p.gpu_layers.unwrap_or(999).to_string());
             args.push("-fit".into());
             args.push("off".into());
-            offload_summary = format!("gpu (all layers, VRAM {free_vram_mib}/{total_vram_mib} MiB free)");
+            offload_summary =
+                format!("gpu (all layers, VRAM {free_vram_mib}/{total_vram_mib} MiB free)");
         }
 
         OffloadMode::Cpu => {
@@ -458,15 +973,21 @@ pub fn build_launch_plan(
         args.push("-dev".into());
         args.push(dev.clone());
     }
-    for ot in extra_ot {
-        if !p.override_tensor.iter().any(|x| x == &ot) {
-            args.push("-ot".into());
-            args.push(ot);
+    let mut merged_ot: Vec<String> = Vec::new();
+    let already_emitted_ot = args.iter().any(|a| a == "-ot");
+    if !already_emitted_ot {
+        for ot in extra_ot {
+            if !p.override_tensor.iter().any(|x| x == &ot) {
+                merged_ot.push(ot);
+            }
         }
-    }
-    for ot in &p.override_tensor {
-        args.push("-ot".into());
-        args.push(ot.clone());
+        for ot in &p.override_tensor {
+            merged_ot.push(ot.clone());
+        }
+        if !merged_ot.is_empty() {
+            args.push("-ot".into());
+            args.push(merged_ot.join(","));
+        }
     }
     if p.no_op_offload == Some(true) {
         args.push("--no-op-offload".into());
@@ -606,21 +1127,24 @@ pub fn build_launch_plan(
         args.push(v.to_string());
     }
 
-    // Speculative decoding
+    // Speculative decoding (skip --spec-draft-n-max if qwen4-auto already emitted it)
+    let has_spec_n_max = args.iter().any(|a| a == "--spec-draft-n-max");
     if let Some(md) = &p.model_draft {
         args.push("-md".into());
         args.push(md.to_string_lossy().into_owned());
     }
     if let Some(v) = p.draft_max {
-        args.push("--draft-max".into());
-        args.push(v.to_string());
+        if !has_spec_n_max {
+            args.push("--spec-draft-n-max".into());
+            args.push(v.to_string());
+        }
     }
     if let Some(v) = p.draft_min {
-        args.push("--draft-min".into());
+        args.push("--spec-draft-n-min".into());
         args.push(v.to_string());
     }
     if let Some(v) = p.draft_p_min {
-        args.push("--draft-p-min".into());
+        args.push("--spec-draft-p-min".into());
         args.push(format!("{v}"));
     }
     if let Some(v) = p.gpu_layers_draft {

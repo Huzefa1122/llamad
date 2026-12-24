@@ -77,7 +77,7 @@ pub fn connect_target(
                 synced.push("opencode");
             }
             if home.join(".pi/agent").exists() || which_exists("pi") {
-                connect_pi(&home, cfg, base_url, &models)?;
+                connect_pi(&home, cfg, base_url, &models, chosen_default.as_deref(), set_default)?;
                 synced.push("pi");
             }
             if home.join(".codex").exists() || which_exists("codex") {
@@ -102,7 +102,7 @@ pub fn connect_target(
             connect_opencode(&home_dir()?, cfg, base_url, &models, chosen_default.as_deref(), set_default)?;
         }
         "pi" => {
-            connect_pi(&home_dir()?, cfg, base_url, &models)?;
+            connect_pi(&home_dir()?, cfg, base_url, &models, chosen_default.as_deref(), set_default)?;
         }
         "codex" => {
             connect_codex(&home_dir()?, base_url, chosen_default.as_deref(), set_default)?;
@@ -226,6 +226,8 @@ fn connect_pi(
     cfg: &AppConfig,
     base_url: &str,
     models: &[ModelSpec],
+    default_model: Option<&str>,
+    set_default: bool,
 ) -> Result<()> {
     let dir = home.join(".pi/agent");
     fs::create_dir_all(&dir)?;
@@ -252,20 +254,55 @@ fn connect_pi(
         } else {
             json!(["text"])
         };
-        let entry = json!({
+        let arch_lc = m.gguf.architecture.to_ascii_lowercase();
+        let is_qwen4 = m.gguf.has_thinking_template && arch_lc == "qwen4exp";
+        let is_minicpm5 = m.gguf.has_thinking_template && arch_lc.starts_with("minicpm5");
+        let is_qwen_legacy_thinking =
+            m.gguf.has_thinking_template && arch_lc.starts_with("qwen") && !is_qwen4;
+        let compat = if is_qwen_legacy_thinking {
+            json!({
+                "supportsStore": false,
+                "supportsDeveloperRole": false,
+                "supportsReasoningEffort": false,
+                "thinkingFormat": "qwen-chat-template",
+                "maxTokensField": "max_tokens"
+            })
+        } else {
+            json!({
+                "supportsStore": false,
+                "supportsDeveloperRole": false,
+                "supportsReasoningEffort": true,
+                "maxTokensField": "max_tokens"
+            })
+        };
+        let mut entry = json!({
             "id": m.name,
             "name": model_display_name(m, ctx),
             "reasoning": m.gguf.has_thinking_template,
             "input": input,
             "contextWindow": ctx,
             "maxTokens": max_tok,
-            "compat": {
-                "supportsStore": false,
-                "supportsDeveloperRole": false,
-                "supportsReasoningEffort": true,
-                "maxTokensField": "max_tokens"
-            }
+            "compat": compat
         });
+        if is_qwen4 {
+            entry["thinkingLevelMap"] = json!({
+                "off": "off",
+                "minimal": "low",
+                "low": "low",
+                "medium": "low",
+                "high": "high",
+                "xhigh": "xhigh"
+            });
+        } else if is_minicpm5 {
+            entry["thinkingLevelMap"] = json!({
+                "off": "none",
+                "minimal": "minimal",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "high"
+            });
+        }
         model_list.push(entry);
     }
 
@@ -282,6 +319,29 @@ fn connect_pi(
         models.len(),
         path.display()
     );
+
+    if set_default {
+        if let Some(dm) = default_model {
+            let settings_path = dir.join("settings.json");
+            backup_once(&settings_path);
+            let mut settings: Value = if settings_path.exists() {
+                let txt = fs::read_to_string(&settings_path)?;
+                serde_json::from_str(&txt).context("Failed to parse ~/.pi/agent/settings.json")?
+            } else {
+                json!({})
+            };
+            settings["defaultProvider"] = json!("llamad");
+            settings["defaultModel"] = json!(dm);
+            if settings.get("defaultThinkingLevel").is_none() {
+                settings["defaultThinkingLevel"] = json!("medium");
+            }
+            fs::write(&settings_path, serde_json::to_string_pretty(&settings)? + "\n")?;
+            println!(
+                "pi:       set default model -> llamad/{dm} ({})",
+                settings_path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -438,7 +498,7 @@ pub fn launch_cli(
         }
         "pi" => {
             let models = list_models(paths)?;
-            let _ = connect_pi(&home_dir()?, cfg, base_url, &models);
+            let _ = connect_pi(&home_dir()?, cfg, base_url, &models, None, false);
             cmd.args(["--provider", "llamad", "--model", model]);
         }
         "aider" => {

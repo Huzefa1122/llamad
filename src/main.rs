@@ -111,6 +111,16 @@ enum Commands {
         action: String,
     },
 
+    /// Build a fast local sidecar copy of a qwen4 model's PLE n-gram table (for slow/FUSE model mounts)
+    #[command(name = "ple-cache")]
+    PleCache {
+        /// Model name/tag
+        model: String,
+        /// Rebuild the sidecar even if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Create/import a model from an Ollama-style Modelfile (supports BUILD, OFFLOAD, ARGS, ENV too)
     Create {
         /// Model name/tag
@@ -805,6 +815,51 @@ async fn main() -> Result<()> {
                     name, build, vram, total, proc_str, ctx, pid, until
                 );
             }
+        }
+
+        Commands::PleCache { model, force } => {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let spec = load_model(&paths, &model)?;
+            let dest = offload::qwen4_ple_cache_path(&spec)
+                .context("Cannot determine cache directory (HOME not set)")?;
+            if dest.exists() && !force {
+                println!("PLE sidecar already exists: {}", dest.display());
+                return Ok(());
+            }
+            let (_primary, shards, _total) = gguf::resolve_gguf_path(&spec.model_path)?;
+            let (shard, offset, n_bytes) =
+                gguf::find_tensor(&shards, "per_layer_token_embd.weight")?
+                    .context("Model has no per_layer_token_embd.weight tensor (not a qwen4exp model?)")?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = dest.with_extension("bin.tmp");
+            println!(
+                "Copying {:.2} MiB from {} (offset {}) to {}",
+                n_bytes as f64 / 1048576.0,
+                shard.display(),
+                offset,
+                dest.display()
+            );
+            let mut src = fs::File::open(&shard)?;
+            src.seek(SeekFrom::Start(offset))?;
+            let mut dst = fs::File::create(&tmp)?;
+            let mut left = n_bytes;
+            let mut buf = vec![0u8; 16 * 1024 * 1024];
+            let t0 = std::time::Instant::now();
+            while left > 0 {
+                let want = buf.len().min(left as usize);
+                src.read_exact(&mut buf[..want])?;
+                dst.write_all(&buf[..want])?;
+                left -= want as u64;
+            }
+            drop(dst);
+            fs::rename(&tmp, &dest)?;
+            println!(
+                "PLE sidecar ready in {:.1}s: {}",
+                t0.elapsed().as_secs_f64(),
+                dest.display()
+            );
         }
 
         Commands::Show { model, plan, ctx } => {
