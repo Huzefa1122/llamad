@@ -5,16 +5,18 @@ use crate::config::{
 use crate::gpu::query_process_memory;
 use crate::offload::{LaunchPlan, build_launch_plan};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 
@@ -303,9 +305,15 @@ impl Supervisor {
             let _ = fs::rename(&log_path, prev);
         }
 
-        let log_file = File::create(&log_path)
-            .with_context(|| format!("Failed to create log file {}", log_path.display()))?;
-        let log_err = log_file.try_clone()?;
+        let mut log_file = Some(
+            File::create(&log_path)
+                .with_context(|| format!("Failed to create log file {}", log_path.display()))?,
+        );
+        let is_strata = plan
+            .binary
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("strata-nemochonk");
 
         tracing::info!(
             "Starting '{}' [build={}, {}] on 127.0.0.1:{} -> {} {}",
@@ -319,10 +327,15 @@ impl Supervisor {
 
         let t0 = Instant::now();
         let mut cmd = Command::new(&plan.binary);
-        cmd.args(&plan.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err));
+        cmd.args(&plan.args).stdin(Stdio::null());
+        if is_strata {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            let f = log_file.take().expect("log file initialized");
+            let log_err = f.try_clone()?;
+            cmd.stdout(Stdio::from(f))
+                .stderr(Stdio::from(log_err));
+        }
 
         for (k, v) in &plan.env {
             cmd.env(k, v);
@@ -341,8 +354,19 @@ impl Supervisor {
             .with_context(|| format!("Failed to spawn {}", plan.binary.display()))?;
         let pid = child.id().unwrap_or(0);
 
+        if is_strata {
+            let shared_log = Arc::new(std::sync::Mutex::new(
+                log_file.take().expect("log file initialized"),
+            ));
+            if let Some(stdout) = child.stdout.take() {
+                spawn_strata_log_forwarder(stdout, Arc::clone(&shared_log), canonical.clone());
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_strata_log_forwarder(stderr, shared_log, canonical.clone());
+            }
+        }
+
         // Poll /health (or /v1/health for strata-nemochonk) until ready or child exits
-        let is_strata = plan.binary.to_string_lossy().to_ascii_lowercase().contains("strata-nemochonk");
         let health_url = if is_strata {
             format!("http://127.0.0.1:{port}/v1/health")
         } else {
@@ -515,6 +539,37 @@ impl Supervisor {
 fn pick_free_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+fn spawn_strata_log_forwarder<R>(reader: R, log_file: Arc<std::sync::Mutex<File>>, model: String)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let ts = Local::now().format("%H:%M:%S%.3f");
+            if let Ok(mut f) = log_file.lock() {
+                let _ = writeln!(f, "{ts} {line}");
+                let _ = f.flush();
+            }
+            if line.contains("FATAL")
+                || line.contains("ERROR:")
+                || line.contains("decode error:")
+                || line.contains("MTP step error:")
+            {
+                tracing::error!("[{model}] {line}");
+            } else if line.contains("WARNING:") || line.contains("failed (") || line.contains("save failed") {
+                tracing::warn!("[{model}] {line}");
+            } else if line.starts_with("[nc-http] #")
+                || line.starts_with("[nc] Loaded in ")
+                || line.starts_with("[nc]   Total VRAM experts:")
+                || line.starts_with("[nc] conversation cache:")
+            {
+                tracing::info!("[{model}] {line}");
+            }
+        }
+    });
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> String {
