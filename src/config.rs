@@ -116,6 +116,12 @@ impl BuildConfig {
         }
         false
     }
+
+    /// Detect if this build is the native strata-nemochonk server binary.
+    pub fn is_strata_nemochonk(&self) -> bool {
+        let s = self.binary.to_string_lossy().to_ascii_lowercase();
+        s.contains("strata-nemochonk") || s.contains("strata_nemochonk")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -79,6 +79,114 @@ pub fn build_launch_plan(
         other => other,
     };
 
+    // Native strata-nemochonk v7 engine (Mistral 5 NemoChonk IQ2_XXS / MXFP8)
+    if build.is_strata_nemochonk() {
+        let mut args: Vec<String> = Vec::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in &build.env {
+            env.insert(k.clone(), v.clone());
+        }
+        let defaults_env = [
+            ("STRATA_NC_MIX_CHUNK", "1024"),
+            ("STRATA_PCIE_COLD_PREFILL", "1"),
+            ("STRATA_NC_PIN_COLD", "1"),
+            ("STRATA_NC_TC_PREFILL", "1"),
+            ("STRATA_NC_PREFILL_CPU_FRAC", "25"),
+            ("STRATA_NC_COLD_STAGE_MIB", "64"),
+            ("STRATA_NC_GDP_WY_MIN_T", "8192"),
+        ];
+        for (k, v) in defaults_env {
+            env.entry(k.to_string()).or_insert_with(|| v.to_string());
+        }
+        for (k, v) in &p.env {
+            env.insert(k.clone(), v.clone());
+        }
+
+        let effective_ctx = ctx_override.or(p.ctx_size).unwrap_or(524288);
+        let kv = p.cache_type_k.as_deref().unwrap_or("q8_0");
+        let threads = p.threads.unwrap_or(10);
+        let reasoning = p.reasoning_effort.as_deref().unwrap_or("low");
+        let temp = p.temp.unwrap_or(1.0);
+        let top_p = p.top_p.unwrap_or(1.0);
+        let min_p = p.min_p.unwrap_or(0.005);
+        // Reserve 0.2 GB on headless AI mode (proven 76/512 slots, 156 MiB free),
+        // or proportionally more on workstation desktop sessions.
+        let reserve_gb = if headroom <= 400 {
+            0.20f64
+        } else {
+            (headroom as f64 / 1024.0).max(0.20)
+        };
+
+        args.extend([
+            "--model".into(),
+            spec.model_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--served-model-name".into(),
+            spec.name.clone(),
+            "--ctx".into(),
+            effective_ctx.to_string(),
+            "--kv".into(),
+            kv.to_string(),
+            "--elastic".into(),
+            "1".into(),
+            "--kv-init".into(),
+            "4096".into(),
+            "--chunk".into(),
+            p.batch_size.unwrap_or(4096).to_string(),
+            "--cpu-threads".into(),
+            threads.to_string(),
+            "--promote".into(),
+            "3".into(),
+            "--conversation-cache-mib".into(),
+            "1024".into(),
+            "--conversation-cache-min-tokens".into(),
+            "256".into(),
+            "--mtp".into(),
+            "0".into(),
+            "--lookup".into(),
+            "0".into(),
+            "--cuda-graph".into(),
+            "1".into(),
+            "--reasoning".into(),
+            reasoning.to_string(),
+            "--temp".into(),
+            format!("{temp}"),
+            "--top-p".into(),
+            format!("{top_p}"),
+            "--min-p".into(),
+            format!("{min_p}"),
+        ]);
+        if !p.extra_args.iter().any(|a| a == "--vram-reserve-gb") {
+            args.push("--vram-reserve-gb".into());
+            args.push(format!("{reserve_gb:.2}"));
+        }
+        if !p.extra_args.iter().any(|a| a == "--expert-profile") {
+            if let Some(home) = std::env::var_os("HOME") {
+                let eprof = PathBuf::from(home).join(".config/strata/nemochonk-iq2xxs.eprof");
+                if eprof.exists() {
+                    args.push("--expert-profile".into());
+                    args.push(eprof.to_string_lossy().into_owned());
+                }
+            }
+        }
+        args.extend(p.extra_args.iter().cloned());
+
+        return Ok(LaunchPlan {
+            binary: build.binary.clone(),
+            args,
+            env,
+            effective_ctx,
+            offload_summary: format!(
+                "strata-nemochonk v7 (VRAM {free_vram_mib}/{total_vram_mib} MiB free, reserve={reserve_gb:.2} GiB, kv={kv}, ch={}, thr={threads})",
+                p.batch_size.unwrap_or(4096)
+            ),
+            build_tag: build_tag.to_string(),
+        });
+    }
+
     let mut args: Vec<String> = Vec::new();
     let mut env: BTreeMap<String, String> = BTreeMap::new();
 

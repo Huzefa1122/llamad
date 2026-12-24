@@ -341,8 +341,13 @@ impl Supervisor {
             .with_context(|| format!("Failed to spawn {}", plan.binary.display()))?;
         let pid = child.id().unwrap_or(0);
 
-        // Poll /health until ready or child exits
-        let health_url = format!("http://127.0.0.1:{port}/health");
+        // Poll /health (or /v1/health for strata-nemochonk) until ready or child exits
+        let is_strata = plan.binary.to_string_lossy().to_ascii_lowercase().contains("strata-nemochonk");
+        let health_url = if is_strata {
+            format!("http://127.0.0.1:{port}/v1/health")
+        } else {
+            format!("http://127.0.0.1:{port}/health")
+        };
         let start_timeout = Duration::from_secs(300);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
