@@ -309,11 +309,10 @@ impl Supervisor {
             File::create(&log_path)
                 .with_context(|| format!("Failed to create log file {}", log_path.display()))?,
         );
-        let is_strata = plan
-            .binary
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("strata-nemochonk");
+        let bin_lc = plan.binary.to_string_lossy().to_ascii_lowercase();
+        let is_strata = bin_lc.contains("strata-nemochonk")
+            || bin_lc.contains("chonk-engine")
+            || bin_lc.contains("chonkengine");
 
         tracing::info!(
             "Starting '{}' [build={}, {}] on 127.0.0.1:{} -> {} {}",

@@ -122,6 +122,12 @@ impl BuildConfig {
         let s = self.binary.to_string_lossy().to_ascii_lowercase();
         s.contains("strata-nemochonk") || s.contains("strata_nemochonk")
     }
+
+    /// Detect if this build is the custom ChonkEngine binary (3-tier MXFP4 VRAM->DDR5->io_uring).
+    pub fn is_chonk_engine(&self) -> bool {
+        let s = self.binary.to_string_lossy().to_ascii_lowercase();
+        s.contains("chonk-engine") || s.contains("chonkengine")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

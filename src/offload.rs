@@ -79,6 +79,90 @@ pub fn build_launch_plan(
         other => other,
     };
 
+    // Custom ChonkEngine (3-tier lossless MXFP4: VRAM -> DDR5 SLRU+W2T -> io_uring O_DIRECT)
+    if build.is_chonk_engine() {
+        let mut args: Vec<String> = Vec::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in &build.env {
+            env.insert(k.clone(), v.clone());
+        }
+        let defaults_env = [
+            ("CHONK_RAM_GIB", "24.5"),
+            ("CHONK_QD", "4"),
+            ("CHONK_O_DIRECT", "1"),
+            ("CHONK_SLICES", "16"),
+            ("CHONK_SPIN", "0"),
+            ("CHONK_PREFETCH", "0"),
+            ("CHONK_GLOBAL_VRAM", "1"),
+        ];
+        for (k, v) in defaults_env {
+            env.entry(k.to_string()).or_insert_with(|| v.to_string());
+        }
+        for (k, v) in &p.env {
+            env.insert(k.clone(), v.clone());
+        }
+
+        let effective_ctx = ctx_override.or(p.ctx_size).unwrap_or(65536);
+        let kv = p.cache_type_k.as_deref().unwrap_or("q8_0");
+        let threads = p.threads.unwrap_or(16);
+        let temp = p.temp.unwrap_or(1.0);
+        let top_p = p.top_p.unwrap_or(1.0);
+        let min_p = p.min_p.unwrap_or(0.005);
+        let reserve_gb = if headroom <= 400 {
+            0.12f64
+        } else {
+            (headroom as f64 / 1024.0).max(0.12)
+        };
+
+        args.extend([
+            "--model".into(),
+            spec.model_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--served-model-name".into(),
+            spec.name.clone(),
+            "--ctx".into(),
+            effective_ctx.to_string(),
+            "--kv".into(),
+            kv.to_string(),
+            "--cpu-threads".into(),
+            threads.to_string(),
+            "--promote".into(),
+            "0".into(),
+            "--cuda-graph".into(),
+            "0".into(),
+            "--lookup".into(),
+            "0".into(),
+            "--mtp".into(),
+            "0".into(),
+            "--temp".into(),
+            format!("{temp}"),
+            "--top-p".into(),
+            format!("{top_p}"),
+            "--min-p".into(),
+            format!("{min_p}"),
+        ]);
+        if !p.extra_args.iter().any(|a| a == "--vram-reserve-gb") {
+            args.push("--vram-reserve-gb".into());
+            args.push(format!("{reserve_gb:.2}"));
+        }
+        args.extend(p.extra_args.iter().cloned());
+
+        let ram_gib_str = env.get("CHONK_RAM_GIB").cloned().unwrap_or_else(|| "24.0".to_string());
+        return Ok(LaunchPlan {
+            binary: build.binary.clone(),
+            args,
+            env,
+            effective_ctx,
+            offload_summary: format!(
+                "ChonkEngine 3-tier MXFP4 (VRAM {free_vram_mib}/{total_vram_mib} MiB free, reserve={reserve_gb:.2} GiB, kv={kv}, ram={ram_gib_str} GiB, thr={threads})"
+            ),
+            build_tag: build_tag.to_string(),
+        });
+    }
+
     // Native strata-nemochonk v7 engine (Mistral 5 NemoChonk IQ2_XXS / MXFP8)
     if build.is_strata_nemochonk() {
         let mut args: Vec<String> = Vec::new();
