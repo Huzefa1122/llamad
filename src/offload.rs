@@ -79,6 +79,91 @@ pub fn build_launch_plan(
         other => other,
     };
 
+    // Custom ChonkQwen4 (Qwen4-35B-A3B UD-IQ4_XS + Q8_0 PLE + Q8_0 KV + TriAttn + MTP)
+    if build.is_chonk_qwen4() {
+        let mut args: Vec<String> = Vec::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in &build.env {
+            env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &p.env {
+            env.insert(k.clone(), v.clone());
+        }
+        let tri_budget = p.triattn_budget.unwrap_or(32768);
+        let effective_ctx = ctx_override.or(p.ctx_size).unwrap_or(524288);
+        let threads = p.threads.unwrap_or(10);
+        let mtp = p.draft_max.unwrap_or(2);
+        let temp = p.temp.unwrap_or(0.0);
+        let top_p = p.top_p.unwrap_or(0.95);
+        let top_k = p.top_k.unwrap_or(20);
+        let hr = if headroom <= 400 { headroom.max(64) } else { 80 };
+        let reason = p.reasoning_effort.as_deref().unwrap_or("xhigh");
+
+        args.extend([
+            "--serve".into(),
+            "--model".into(),
+            spec.model_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--model-name".into(),
+            spec.name.clone(),
+            "--triattn-budget".into(),
+            tri_budget.to_string(),
+            "--cpu-threads".into(),
+            threads.to_string(),
+            "--headroom-mib".into(),
+            hr.to_string(),
+            "--mtp".into(),
+            mtp.to_string(),
+            "--draft-vocab".into(),
+            "90112".into(),
+            "--temp".into(),
+            format!("{temp}"),
+            "--top-p".into(),
+            format!("{top_p}"),
+            "--top-k".into(),
+            top_k.to_string(),
+            "--reasoning-effort".into(),
+            reason.to_string(),
+        ]);
+        if let Some(ref mm) = spec.mmproj_path {
+            if !p.extra_args.iter().any(|a| a == "--mmproj") {
+                args.push("--mmproj".into());
+                args.push(mm.to_string_lossy().into_owned());
+                args.push("--mmproj-lazy".into());
+            }
+        }
+        // Forward only ChonkQwen4-compatible flags (--ple, --eprof, --chunk, --draft-vocab, --mmproj, --mmproj-lazy, --image-max-tokens).
+        let mut i = 0;
+        while i < p.extra_args.len() {
+            let a = &p.extra_args[i];
+            if matches!(a.as_str(), "--ple" | "--eprof" | "--chunk" | "--draft-vocab" | "--mmproj" | "--image-max-tokens") && i + 1 < p.extra_args.len() {
+                args.push(a.clone());
+                args.push(p.extra_args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if a == "--mmproj-lazy" {
+                args.push(a.clone());
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        return Ok(LaunchPlan {
+            binary: build.binary.clone(),
+            args,
+            env,
+            effective_ctx,
+            offload_summary: format!(
+                "ChonkQwen4 IQ4_XS+Q8PLE (VRAM {free_vram_mib}/{total_vram_mib} MiB free, hr={hr} MiB, tri={tri_budget}, mtp={mtp}, thr={threads})"
+            ),
+            build_tag: build_tag.to_string(),
+        });
+    }
+
     // Custom ChonkEngine (3-tier lossless MXFP4: VRAM -> DDR5 SLRU+W2T -> io_uring O_DIRECT)
     if build.is_chonk_engine() {
         let mut args: Vec<String> = Vec::new();

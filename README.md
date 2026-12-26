@@ -26,7 +26,7 @@ A fast, userland **Rust** inference manager and daemon for `llama.cpp` that acts
 Requires Rust (`cargo`) and at least one compiled `llama-server` binary from `llama.cpp`.
 
 ```bash
-git clone git@khub.local:admin/llamad/llamad.git
+git clone git@github.com:Huzefa1122/llamad.git
 cd llamad
 ./install.sh
 ```

@@ -128,6 +128,12 @@ impl BuildConfig {
         let s = self.binary.to_string_lossy().to_ascii_lowercase();
         s.contains("chonk-engine") || s.contains("chonkengine")
     }
+
+    /// Detect if this build is the custom ChonkQwen4 binary (Qwen4-35B-A3B IQ4_XS + Q8_0 PLE + TriAttn + MTP).
+    pub fn is_chonk_qwen4(&self) -> bool {
+        let s = self.binary.to_string_lossy().to_ascii_lowercase();
+        s.contains("chonk-qwen4") || s.contains("chonkqwen4")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

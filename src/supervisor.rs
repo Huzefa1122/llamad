@@ -312,7 +312,9 @@ impl Supervisor {
         let bin_lc = plan.binary.to_string_lossy().to_ascii_lowercase();
         let is_strata = bin_lc.contains("strata-nemochonk")
             || bin_lc.contains("chonk-engine")
-            || bin_lc.contains("chonkengine");
+            || bin_lc.contains("chonkengine")
+            || bin_lc.contains("chonk-qwen4")
+            || bin_lc.contains("chonkqwen4");
 
         tracing::info!(
             "Starting '{}' [build={}, {}] on 127.0.0.1:{} -> {} {}",
@@ -561,6 +563,10 @@ where
             } else if line.contains("WARNING:") || line.contains("failed (") || line.contains("save failed") {
                 tracing::warn!("[{model}] {line}");
             } else if line.starts_with("[nc-http] #")
+                || line.starts_with("[ce-http]")
+                || line.starts_with("[mmproj]")
+                || line.starts_with("[TriAttn]")
+                || line.starts_with("[ChonkEngine]")
                 || line.starts_with("[nc] Loaded in ")
                 || line.starts_with("[nc]   Total VRAM experts:")
                 || line.starts_with("[nc] conversation cache:")

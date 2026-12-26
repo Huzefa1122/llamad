@@ -3,6 +3,8 @@ name = "llamad"
 version = "0.1.0"
 edition = "2024"
 description = "Userland llama.cpp model manager, auto-offloader, Ollama-compatible daemon, and chat CLI"
+license = "Apache-2.0"
+repository = "https://github.com/Huzefa1122/llamad"
 
 [[bin]]
 name = "llamad"
